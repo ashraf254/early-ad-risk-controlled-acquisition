@@ -1,0 +1,53 @@
+# Risk-controlled sequential test acquisition for early prediction of Alzheimer's dementia
+
+Code for the manuscript *"Risk-controlled sequential test acquisition for early prediction of Alzheimer's dementia: a missing-modality deep survival model with finite-sample guarantees, validated across ADNI and NACC"* (Mohamed, Sayed and Omara).
+
+The pipeline builds progression cohorts from ADNI and NACC, harmonises cognitive and MRI features, trains one missing-modality deep survival network (**SurvFormer**) that predicts 3-year dementia risk at every acquisition stage (cognition → MRI → biomarker), calibrates a test-ordering policy with **Learn-then-Test** so that the share of decisions differing from the full-panel decision is at most α with probability ≥ 1 − δ, and evaluates its transport to a temporal (ADNI3) and an external (NACC) cohort.
+
+> **No data are included.** ADNI and NACC data are available to qualified researchers under their own data use agreements and must not be redistributed. Every script reads data from a local `data/` folder and writes participant-level intermediate files only to `data/processed/`, which is excluded from version control.
+
+## Data access
+* **ADNI** — apply at <https://adni.loni.usc.edu>. Needed: the ADNIMERGE2 R package data (`.rda` files, including the ADSP-PHC harmonised FreeSurfer and amyloid PET tables), `UCBERKELEY_AMY_6MM_<date>.csv` and `C2N_PRECIVITYAD2_PLASMA_<date>.csv`.
+* **NACC** — request at <https://naccdata.org>: Uniform Data Set with neuropathology and genetics (`investigator_ftldlbd_nacc75.csv`) and mixed-protocol MRI (`investigator_mri_nacc75.csv`).
+
+## Expected layout
+```
+data/raw/clinical/ADNIMERGE2_extracted/clinical_data/ADNIMERGE2/data/*.rda
+data/raw/pet/UCBERKELEY_AMY_6MM_26Oct2026.csv          # rename or edit the path in src/88 for another release
+data/raw/blood/C2N_PRECIVITYAD2_PLASMA_26Oct2026.csv
+data/external/nacc/raw/investigator_ftldlbd_nacc75.csv
+data/external/nacc/raw/investigator_mri_nacc75.csv
+```
+
+## Installation
+```
+python -m pip install -r requirements.txt
+```
+Tested with Python 3.11 and PyTorch 2.15 (CPU). The full pipeline runs in about 2.5 hours on a laptop CPU; SurvFormer training dominates.
+
+## Running
+Windows: `powershell -ExecutionPolicy Bypass -File scripts\run_all.ps1` — Linux/macOS: `bash scripts/run_all.sh`
+
+| Script | Purpose |
+|---|---|
+| `00_extract_clinical_tables.py` | Export ADNIMERGE2 clinical tables to CSV |
+| `88_progression_audit.py` | ADNI and NACC baseline cohorts, events, modality availability |
+| `89_harmonized_baselines.py` | Harmonised features (CN-referenced MRI W-scores); Cox, RSF, gradient-boosted survival, LR, XGBoost; CV, temporal and external validation |
+| `90_deep_survival_final.py` | SurvFormer (5-member ensemble, stage-structured masking); stage-wise risks |
+| `91_risk_controlled_acquisition.py` | Learn-then-Test acquisition policy and comparators; temporal and external transport |
+| `92_transport_certification.py` | Local label-free calibration, feature-based density-ratio weights, label-free audit, cost sensitivity |
+| `93_voi_comparison.py` | Value-of-information acquisition vs Learn-then-Test |
+| `94_table1_calibration.py` | Baseline characteristics and calibration deciles (aggregate only) |
+| `95_guarantee_validity.py` | Guarantee validity over 500 calibration splits |
+| `manuscript/gen_tables.py` | Generates every manuscript table from the aggregate outputs |
+
+Each experiment writes to `results/<experiment>/run_<timestamp>/`; the table generator uses the most recent run of each experiment. Seeds are fixed in every script.
+
+## Privacy and AI tools
+Participant-level data must stay on the analyst's computer and must not be uploaded to third-party services, including AI tools, in line with the ADNI and NACC data use agreements. Only aggregate outputs (metrics, counts, calibration deciles) are written to `results/`.
+
+## Citation
+If you use this code, please cite the manuscript (citation to be added on publication) and acknowledge ADNI and NACC as required by their data use agreements.
+
+## License
+MIT (see `LICENSE`).

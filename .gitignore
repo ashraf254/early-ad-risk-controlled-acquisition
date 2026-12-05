@@ -1,0 +1,12 @@
+# Participant-level data must never be committed (ADNI and NACC data use agreements)
+data/
+results/
+*.csv
+*.rda
+*.zip
+*.parquet
+!requirements.txt
+__pycache__/
+*.pyc
+.venv/
+manuscript/tables/
