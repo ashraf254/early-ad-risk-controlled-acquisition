@@ -61,3 +61,14 @@ MIT (see `LICENSE`).
 | 96d | `src/96d_table1.py` | baseline characteristics |
 
 Run `scripts/run_v5.ps1`, then `run_v5b.ps1`, `run_v6.ps1` and `run_v9.ps1` from the project root.
+
+### Revision V10 (independent code audit)
+* MRI predictor date: the date of the FreeSurfer-processed scan actually used (it may follow the MRI visit date by up to 30 days);
+  the landmark and the fixed-landmark exclusion use this date (`96a`).
+* No-CDR-SB/FAQ and cognitive-test-only stages: SurvFormer is retrained without those inputs (restricted models); the full model
+  with the inputs hidden at prediction is reported separately as `survformer_masked` (`96b`).
+* Candidate ordering: training-split order, cross-fitted (2-fold) training order, the same frontier in a fixed random order, a random
+  order of the whole grid, and training order tested on half of the calibration set (`96c`).
+* IPCW calibration (slope, calibration-in-the-large) and decision curves with marginal and conditional (Cox model of censoring) IPCW.
+* Each run writes `run_manifest.csv` (arguments, seeds, package versions, SHA-256 of its inputs). `scripts/run_v10.ps1` reruns every
+  analysis from the landmark cohorts; the main 96c run stops with an error if the training-split predictions are missing.

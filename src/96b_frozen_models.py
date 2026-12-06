@@ -29,6 +29,11 @@ Stages: T0 demographics+APOE; T1 +cognition; T2 +MRI; T3_any +all available biom
 T3_csf (only that biomarker revealed); T1/T2 also without CDR-SB and FAQ (criterion contamination).
 
 Writes data/processed/v5_predictions[_winXX].csv (participant-level, stays on this computer).
+V10 (code audit): MRI predictor date = actual FreeSurfer scan date (96a); for the no-CDR/FAQ and cognitive-test-only stages
+SurvFormer is RETRAINED without those inputs (restricted models), the full model with the inputs hidden is reported as
+'survformer_masked'; the main run (R repeats, ablate=1, no mode) also writes training-split predictions (role 'train') and
+2-fold cross-fitted training predictions (role 'train_cf') used only to ORDER candidate policies in Exp 96c.
+
 Usage: python 96b_frozen_models.py [R=5] [ablate=1] [WIN tag, e.g. 90 or fixlm180, 0 for none] [mode: coxonly | addtrain | harm_strict | harm_subset]
 """
 import sys, time, warnings, platform
@@ -38,6 +43,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import sklearn
+import hashlib
 from sklearn.model_selection import train_test_split
 import amy_common as A
 
@@ -51,7 +57,8 @@ MODE = sys.argv[4] if len(sys.argv) > 4 else ""
 COXONLY = MODE == "coxonly"          # refit only the Cox comparators and replace their rows
 EXTRAVIEW = MODE == "extraview"      # retrain SurvFormer + Cox and add cognitive-test-only stages (no CDR-SB, FAQ or MCI status)
 ADDTRAIN = MODE == "addtrain"        # retrain SurvFormer and add its predictions on the TRAINING split (used only to order candidates)
-HARM = MODE[5:] if MODE.startswith("harm_") else ""   # NACC harmonisation: strict (ADNI training CN parameters) or subset (held-out NACC CN reference)
+HARM = MODE[5:] if MODE.startswith("harm_") else ""
+FULL = ABLATE and MODE == ""         # V10 main run: also restricted models, training-split and cross-fitted training predictions   # NACC harmonisation: strict (ADNI training CN parameters) or subset (held-out NACC CN reference)
 TAG = (f"_win{WIN}" if WIN.isdigit() else f"_{WIN}") if WIN else ""
 OTAG = TAG + (f"_harm_{HARM}" if HARM else "")
 OUT = A.run_dir(ROOT, "exp96b_frozen_models" + TAG)
@@ -74,6 +81,7 @@ BIO = ["centiloid", "csf_ptau_ab42", "plasma_ptau217"]
 MRAW = [c for c in XA.columns if c.startswith("mri_") and c != "mri_icv"]
 VOL = [c for c in MRAW if not c.endswith("_thk")]
 NOCRIT = {"cdrsb", "faq"}
+RESTR = {"noCDRFAQ": NOCRIT, "cogonly": NOCRIT | {"mci"}}   # V10: models TRAINED without these inputs (not only hidden at test)
 log(f"ADNI {len(XA)}, NACC {len(XN)}; raw MRI features {len(MRAW)}")
 
 
@@ -231,8 +239,24 @@ def stage_views(feats, mri):
 
 
 def predict(models, D, meta, views, role, rep, design, rows, ext=False):
+    """survformer rows for the restricted stages come from the restricted models (trained without CDR-SB/FAQ[/MCI]);
+    the full model with those inputs hidden at prediction is kept as 'survformer_masked' for comparison"""
+    jobs = []
     for name, mdl in models.items():
+        if name.startswith("survformer_restricted_"):
+            continue
         for st, show in views.items():
+            suf = st.split("_", 1)[1] if "_" in st else ""
+            if suf in RESTR and name not in ("survformer", "cox_stage", "cox_unified"):
+                continue                                                # ablation models: main stages only
+            if name == "survformer" and suf in RESTR and f"survformer_restricted_{suf}" in models:
+                jobs.append(("survformer", models[f"survformer_restricted_{suf}"], st, show))
+                jobs.append(("survformer_masked", mdl, st, show))
+            elif name == "survformer" and suf in RESTR:                 # no restricted model in this run: label honestly
+                jobs.append(("survformer_masked", mdl, st, show))
+            else:
+                jobs.append((name, mdl, st, show))
+    for name, mdl, st, show in jobs:
             if ext and st.startswith("T3"):
                 continue
             if isinstance(mdl, dict):                                   # cox_stage: one model per stage (incl. no-CDR/FAQ)
@@ -262,10 +286,14 @@ def fit_all(Xtr, ttr, etr, feats, groups, mri):
         M["no_stage_mask"] = Ens(X, ttr, etr, feats, groups, stage_mask=False)
         M["no_missing_token"] = Ens(X, ttr, etr, feats, groups, arch="no_missing_token")
         M["mlp"] = Ens(X, ttr, etr, feats, groups, arch="mlp")
+    if FULL or EXTRAVIEW:
+        for k, drop in RESTR.items():
+            fr = [c for c in feats if c not in drop]
+            M[f"survformer_restricted_{k}"] = Ens(Xtr[fr].to_numpy(float), ttr, etr, fr, {c: groups[c] for c in fr})
     v = stage_views(feats, mri)
     M["cox_stage"] = {k: CoxStage(Xtr, ttr, etr, [c for c in feats if c in v[k]]) for k in v}
     if EXTRAVIEW:
-        return {"survformer": M["survformer"], "cox_stage": M["cox_stage"]}
+        return {k: x for k, x in M.items() if k in ("survformer", "cox_stage") or k.startswith("survformer_restricted_")}
     M["cox_unified"] = CoxStage(Xtr, ttr, etr, feats)
     log(f"    models fitted in {time.time() - t1:.0f}s")
     return M
@@ -291,11 +319,22 @@ for rep in range(R):
     groups = {**{c: "demo" for c in DEMO}, **{c: "cog" for c in COG}, **{c: "mri" for c in keep}, **{c: "bio" for c in BIO}}
     M = fit_all(DA.iloc[tr], XA.T_YEARS.to_numpy()[tr], XA.EVENT.to_numpy()[tr], feats, groups, keep)
     v = stage_views(feats, keep)
-    for role, ii in ([("train", tr)] if ADDTRAIN else [("cal", ca), ("test", te)]):
+    MAINV = {k: x for k, x in v.items() if k in ("T0", "T1", "T2") or k.startswith("T3")}
+    roles = [("train", tr)] if ADDTRAIN else ([("cal", ca), ("test", te)] + ([("train", tr)] if FULL else []))
+    for role, ii in roles:
         meta = XA.iloc[ii][METAA].rename(columns={"RID": "id"}).reset_index(drop=True)
         meta = meta.assign(has_plasma=XA.plasma_ptau217.iloc[ii].notna().to_numpy(), has_pet=XA.centiloid.iloc[ii].notna().to_numpy(),
                            has_csf=XA.csf_ptau_ab42.iloc[ii].notna().to_numpy())
-        predict(M, DA.iloc[ii].reset_index(drop=True), meta, v, role, rep, "F", rows)
+        Mr = {"survformer": M["survformer"]} if role == "train" else M
+        predict(Mr, DA.iloc[ii].reset_index(drop=True), meta, MAINV if role == "train" else v, role, rep, "F", rows)
+    if FULL:                                               # cross-fitted (2-fold) training predictions: candidate ordering without in-sample optimism
+        f1, f2 = train_test_split(tr, test_size=0.5, stratify=strat.iloc[tr], random_state=SEED + 100 + rep)
+        for fit_i, prd_i in [(f1, f2), (f2, f1)]:
+            Mcf = Ens(DA.iloc[fit_i][feats].to_numpy(float), XA.T_YEARS.to_numpy()[fit_i], XA.EVENT.to_numpy()[fit_i], feats, groups)
+            meta = XA.iloc[prd_i][METAA].rename(columns={"RID": "id"}).reset_index(drop=True)
+            meta = meta.assign(has_plasma=XA.plasma_ptau217.iloc[prd_i].notna().to_numpy(), has_pet=XA.centiloid.iloc[prd_i].notna().to_numpy(),
+                               has_csf=XA.csf_ptau_ab42.iloc[prd_i].notna().to_numpy())
+            predict({"survformer": Mcf}, DA.iloc[prd_i].reset_index(drop=True), meta, MAINV, "train_cf", rep, "F", rows)
     metaN = XN[["NACCID", "BL_DX", "T_YEARS", "EVENT", "EVENT_AD", "DEATH_BEFORE_DEM", "T_DEATH_YEARS"]].rename(columns={"NACCID": "id"})
     if not ADDTRAIN:
         ev = ~nref.to_numpy() if HARM == "subset" else np.ones(len(XN), bool)
@@ -336,4 +375,10 @@ if COXONLY or ADDTRAIN or EXTRAVIEW:
 P.to_csv(PROC / f"v5_predictions{TAG}.csv", index=False)
 (PROC / f"v5_predictions{OTAG}_partial.csv").unlink(missing_ok=True)
 pd.DataFrame(dict(n_rows=[len(P)], models=[",".join(sorted(P.model.unique()))], R=[R])).to_csv(OUT / "run_info.csv", index=False)
+A_manifest = dict(script="96b", argv=" ".join(sys.argv[1:]), seed=SEED, ensemble_seeds=SEEDS, epochs=EPOCHS, R=R, full=FULL,
+                  landmark_sha256_adni=hashlib.sha256((PROC / f"v5_adni_landmark{TAG}.csv").read_bytes()).hexdigest(),
+                  landmark_sha256_nacc=hashlib.sha256((PROC / f"v5_nacc_landmark{TAG}.csv").read_bytes()).hexdigest(),
+                  python=platform.python_version(), torch=torch.__version__, sklearn=sklearn.__version__, sksurv=sksurv.__version__,
+                  numpy=np.__version__, pandas=pd.__version__, roles=",".join(sorted(P.role.unique())))
+pd.DataFrame([A_manifest]).to_csv(OUT / "run_manifest.csv", index=False)
 log(f"\nEXPERIMENT 96b COMPLETED in {time.time() - T0_:.0f} s; predictions {len(P)} rows (local); saved {OUT}")

@@ -157,6 +157,16 @@ cols_a = [m[1] for m in MRIMAP if m[1] in fs] + ["EstimatedTotalIntraCranialVol"
 m = ab[["RID", "MRI_DATE"]].reset_index().merge(fs[["RID", "D_"] + cols_a], on="RID")
 m["gap"] = (m.D_ - m.MRI_DATE).dt.days.abs()
 m = m[m.gap <= 30].sort_values(["index", "gap"]).groupby("index").head(1).set_index("index").reindex(ab.index)
+# V10 (code audit): the MRI measures are available only from the date of the FreeSurfer-processed scan actually used,
+# which may differ from MRI_DATE by up to 30 days. The MRI predictor date is therefore the later of the two.
+fs_date = m["D_"]
+shift = (fs_date - ab.MRI_DATE).dt.days
+DATES["mri"] = pd.concat([ab.MRI_DATE, fs_date], axis=1).max(axis=1)
+MRI_SHIFT = dict(cohort="ADNI", measure="mri_freesurfer_minus_mri_date", n=int(shift.notna().sum()),
+                 share_after_bl=float((shift > 0).mean()), median_days=float(shift[shift > 0].median()) if (shift > 0).any() else 0.0,
+                 max_days=float(shift.max()) if shift.notna().any() else 0.0)
+log(f"FreeSurfer scan later than MRI_DATE for {int((shift > 0).sum())} of {int(shift.notna().sum())} matched participants "
+    f"(max {MRI_SHIFT['max_days']:.0f} days); MRI predictor date set to the later date")
 for k, a, _, _ in MRIMAP:
     F["mri_" + k] = pd.to_numeric(m[a], errors="coerce") if a in m else np.nan
 F["mri_icv"] = pd.to_numeric(m["EstimatedTotalIntraCranialVol"], errors="coerce")
@@ -173,7 +183,7 @@ F["csf_ptau_ab42"], DATES["csf"] = attach(ab, csf, ["EXAMDATE", "DRAWDATE"], "pt
 pl = rda("UPENN_PLASMA_FUJIREBIO_QUANTERIX")
 F["plasma_ptau217"], DATES["plasma"] = attach(ab, pl, ["EXAMDATE"], pick(pl, ["pT217_F"]), W_BIO)
 
-aud = []
+aud = [MRI_SHIFT]
 for name, ok in [("all", np.ones(len(ab), bool))]:
     lag = pd.concat(DATES, axis=1).sub(ab.BL_DATE, axis=0).apply(lambda s: s.dt.days)
     for k in lag:
@@ -188,7 +198,7 @@ if FIXLM:                                                   # drop measurements 
         for c in cols:
             F.loc[late, c] = np.nan
         DATES[k] = DATES[k].where(~late)
-    keepm = ab.MRI_DATE <= lim
+    keepm = DATES["mri"] <= lim                         # V10: actual date of the MRI measures used
     ab, F = ab[keepm].reset_index(drop=True), F[keepm].reset_index(drop=True)
     DATES = {k: v[keepm].reset_index(drop=True) for k, v in DATES.items()}
 ab2, au = landmark(ab.join(F), list(DATES.values()))

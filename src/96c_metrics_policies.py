@@ -46,6 +46,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import cross_val_predict
 from sksurv.util import Surv
+from sksurv.linear_model import CoxPHSurvivalAnalysis
 from sksurv.metrics import concordance_index_censored, concordance_index_ipcw, cumulative_dynamic_auc, integrated_brier_score, brier_score
 from sksurv.nonparametric import kaplan_meier_estimator
 import amy_common as A
@@ -70,7 +71,11 @@ log = A.log
 pd.set_option("display.width", 240); pd.set_option("display.max_columns", 40)
 P = pd.read_csv(PROC / f"v5_predictions{TAG}.csv", low_memory=False)
 P["id"] = P["id"].astype(str).str.replace(r"\.0$", "", regex=True)
-log(f"predictions: {len(P)} rows; models {sorted(P.model.unique())}; reps {sorted(P.rep.unique())}")
+log(f"predictions: {len(P)} rows; models {sorted(P.model.unique())}; reps {sorted(P.rep.unique())}; roles {sorted(P.role.unique())}")
+if not WIN and not HARM:                                   # V10: the main analysis must not silently drop the ordering analyses
+    miss = [r_ for r_ in ("train", "train_cf") if not ((P.design == "F") & (P.role == r_)).any()]
+    if miss:
+        raise SystemExit(f"ERROR: predictions lack design-F roles {miss}; run 96b in the main mode (R 1) first (scripts/run_v10.ps1)")
 
 
 def W(design, rep, role, model, pop):
@@ -141,6 +146,14 @@ def pred_metrics(Wt, Wref, stage, S=None):
         sl = LogisticRegression(C=1e6, max_iter=2000).fit(lp[:, None], y[m])
         off = sm_intercept(y[m], lp)
         out.update(auroc_3y=roc_auc_score(y[m], r[m]), cal_slope=sl.coef_[0][0], cal_intercept_large=off)
+        # V10: IPCW version (participants censored before 3 y are represented through the weights, Kaplan-Meier of censoring)
+        t_, e_ = Wt.T_YEARS.to_numpy(), Wt.EVENT.to_numpy()
+        x, sc = kaplan_meier_estimator(~e_.astype(bool), t_)
+        Gc = lambda u: np.maximum(np.interp(u, x, sc, left=1.0), 1e-3)
+        wt = np.where(y == 1, 1 / Gc(np.maximum(t_ - 1e-9, 0)), 1 / Gc(3.0))[m]
+        slw = LogisticRegression(C=1e6, max_iter=2000).fit(lp[:, None], y[m], sample_weight=wt)
+        fw = lambda a_: np.average(1 / (1 + np.exp(-(a_ + lp))), weights=wt) - np.average(y[m], weights=wt)
+        out.update(cal_slope_ipcw=slw.coef_[0][0], cal_intercept_large_ipcw=brentq(fw, -10, 10) if fw(-10) < 0 < fw(10) else np.nan)
     return out
 
 
@@ -312,8 +325,26 @@ def conservative(K):
     return (NG - 1,) * (K - 1)
 
 
+def train_front(Wtr, stages, tau, ctr, alpha, au=None):
+    """candidate order from (training or cross-fitted training) predictions: estimate risk and cost of every margin vector,
+    sort by (risk, cost) with lexsort (deterministic: ties keep grid order), keep only candidates with strictly lower cost
+    than every candidate before them (Pareto frontier ordered from safest to cheapest)"""
+    Po = Pol(Wtr, stages, tau, ctr); js, dis, under, cost = Po.grid(); risk = dis / Po.n
+    if au is not None:
+        risk = np.maximum(risk / alpha, (under / max(Po.npos, 1)) / au)
+    o = np.lexsort((cost, risk)); best, front = np.inf, []
+    for i in o:
+        if cost[i] < best - 1e-12:
+            front.append(js[i]); best = cost[i]
+    return front
+
+
 def calibrate(method, Wc, stages, tau, alpha, cost_last, rs, au=None, w=None, Wtr=None, ctr=None):
     K = len(stages)
+    if method == "random_ordered_front":                # ablation: SAME candidates as train_ordered, fixed random order
+        front = train_front(Wtr, stages, tau, ctr, alpha, au)
+        perm = np.random.default_rng(12345).permutation(len(front))
+        return fixed_seq([front[i] for i in perm], Pol(Wc, stages, tau, cost_last), alpha, au)
     if method == "random_ordered":                      # ablation: fixed random order of the whole grid (seed independent of data)
         K = len(stages); js = [(a,) for a in range(NG)] if K == 2 else [(a, b) for a in range(NG) for b in range(NG)]
         perm = np.random.default_rng(12345).permutation(len(js))
@@ -327,14 +358,7 @@ def calibrate(method, Wc, stages, tau, alpha, cost_last, rs, au=None, w=None, Wt
                 front.append(js[i]); best = cost[i]
         return fixed_seq(front, Pol(Wc.iloc[idx[h:]], stages, tau, cost_last[idx[h:]]), alpha, au)
     if method == "train_ordered":                       # order from training-split predictions; test on ALL calibration data
-        Po = Pol(Wtr, stages, tau, ctr); js, dis, under, cost = Po.grid(); risk = dis / Po.n
-        if au is not None:
-            risk = np.maximum(risk / alpha, (under / max(Po.npos, 1)) / au)
-        o = np.lexsort((cost, risk)); best, front = np.inf, []
-        for i in o:
-            if cost[i] < best - 1e-12:
-                front.append(js[i]); best = cost[i]
-        return fixed_seq(front, Pol(Wc, stages, tau, cost_last), alpha, au)
+        return fixed_seq(train_front(Wtr, stages, tau, ctr, alpha, au), Pol(Wc, stages, tau, cost_last), alpha, au)
     if K == 2 or method == "joint_diagonal":
         order = [(j,) * (K - 1) for j in range(NG - 1, -1, -1)]
         if method == "old_sequential" or method == "split_sequential":
@@ -429,6 +453,7 @@ for pop in ["MCI", "ALL"]:
     for rep in MR:
         Wc, _ = W("F", rep, "cal", "survformer", pop); Wt, _ = W("F", rep, "test", "survformer", pop)
         Wtr = W("F", rep, "train", "survformer", pop)[0] if ((P.design == "F") & (P.role == "train")).any() else None
+        Wcf = W("F", rep, "train_cf", "survformer", pop)[0] if ((P.design == "F") & (P.role == "train_cf")).any() else None
         rs = np.random.default_rng(SEED + rep)
         for tau in TAUS:
             for alpha in ALPHAS:
@@ -478,6 +503,12 @@ for pop in ["MCI", "ALL"]:
                         for meth, au in [("train_ordered", None), ("train_ordered_halftest", None), ("random_ordered", None)] + [(f"train_ordered_asym_au{a:g}", a) for a in AUS]:
                             j = calibrate("train_ordered" if meth.startswith("train_ordered_asym") else meth, Wc3, st3, tau, alpha, c3c, rs, au, Wtr=Wr3, ctr=cost_last_of(Wr3, bst))
                             pol_rows.append(dict(design="F", pop=pop, rep=rep, stages=f"T1-T2-{bst}", tau=tau, alpha=alpha, method=meth, **evaluate(Wt3, st3, tau, j, c3t)))
+                        j = calibrate("random_ordered_front", Wc3, st3, tau, alpha, c3c, rs, Wtr=Wr3, ctr=cost_last_of(Wr3, bst))
+                        pol_rows.append(dict(design="F", pop=pop, rep=rep, stages=f"T1-T2-{bst}", tau=tau, alpha=alpha, method="random_ordered_front", **evaluate(Wt3, st3, tau, j, c3t)))
+                    if Wcf is not None:
+                        Wf3 = subset_bio(Wcf, bst)
+                        j = calibrate("train_ordered", Wc3, st3, tau, alpha, c3c, rs, Wtr=Wf3, ctr=cost_last_of(Wf3, bst))
+                        pol_rows.append(dict(design="F", pop=pop, rep=rep, stages=f"T1-T2-{bst}", tau=tau, alpha=alpha, method="crossfit_ordered", **evaluate(Wt3, st3, tau, j, c3t)))
         # risk-cost frontiers (tau 0.3, uncalibrated sweeps on the test split)
         for jj in range(NG):
             frontier.append(dict(pop=pop, rep=rep, method="margin", param=G[jj], **eval_acquire(Wt, ["T1", "T2"], TAU0, ~(np.abs(Wt.r_T1.to_numpy() - TAU0) > G[jj]))))
@@ -493,15 +524,19 @@ for pop in ["MCI", "ALL"]:
     for tau in TAUS:
         for alpha in ALPHAS:
             Wtr0 = W("F", 0, "train", "survformer", pop)[0] if ((P.design == "F") & (P.role == "train")).any() else None
+            Wcf0 = W("F", 0, "train_cf", "survformer", pop)[0] if ((P.design == "F") & (P.role == "train_cf")).any() else None
             for stg, bst, meth in [("T1-T2", None, "joint_diagonal"), ("T1-T2-T3_any", "T3_any", "pareto")] + \
-                                  ([("T1-T2-T3_any", "T3_any", "train_ordered")] if Wtr0 is not None else []):
+                                  ([("T1-T2-T3_any", "T3_any", "train_ordered")] if Wtr0 is not None else []) + \
+                                  ([("T1-T2-T3_any", "T3_any", "crossfit_ordered")] if Wcf0 is not None else []):
                 Wq = subset_bio(Wp, bst) if bst else Wp; stages = ["T1", "T2"] + ([bst] if bst else [])
                 cq = cost_last_of(Wq, bst) if bst else None
-                Wr = subset_bio(Wtr0, bst) if (bst and Wtr0 is not None) else None
+                Wsrc = Wcf0 if meth == "crossfit_ordered" else Wtr0
+                Wr = subset_bio(Wsrc, bst) if (bst and Wsrc is not None) else None
+                meth_c = "train_ordered" if meth == "crossfit_ordered" else meth
                 rs = np.random.default_rng(SEED); v = []
                 for b in range(REPS):
                     idx = rs.permutation(len(Wq)); h = len(Wq) // 2
-                    j = calibrate(meth, Wq.iloc[idx[:h]].reset_index(drop=True), stages, tau, alpha,
+                    j = calibrate(meth_c, Wq.iloc[idx[:h]].reset_index(drop=True), stages, tau, alpha,
                                   cq[idx[:h]] if bst else None, rs, Wtr=Wr, ctr=cost_last_of(Wr, bst) if Wr is not None else None)
                     v.append(evaluate(Wq.iloc[idx[h:]].reset_index(drop=True), stages, tau, j, cq[idx[h:]] if bst else None)["disagree"])
                 v = np.array(v); k = int((v > alpha).sum())
@@ -572,15 +607,19 @@ for pop in ["MCI", "ALL"]:
                         Lr, L, T_ = Wn.iloc[idx[:h2]].copy(), Wn.iloc[idx[h2:kk]].copy(), Wn.iloc[idx[kk:]].copy()   # Lr: intercept (outcomes); L: margins (no labels)
                         obs = 1 - km_at(Lr.T_YEARS.to_numpy(), Lr.EVENT.to_numpy())
                         lg = lambda x: np.log(np.clip(x, 1e-6, 1 - 1e-6) / np.clip(1 - x, 1e-6, 1))
-                        a = brentq(lambda a_: (1 / (1 + np.exp(-(lg(Lr.r_T2.to_numpy()) + a_)))).mean() - obs, -8, 8)
+                        fa = lambda a_: (1 / (1 + np.exp(-(lg(Lr.r_T2.to_numpy()) + a_)))).mean() - obs
+                        if not (np.isfinite(obs) and fa(-8) < 0 < fa(8)):
+                            continue                                    # degenerate local sample: no intercept solution
+                        a = brentq(fa, -8, 8)
                         for X_ in (L, T_):
                             for c in ["r_T1", "r_T2"]:
                                 X_[c] = 1 / (1 + np.exp(-(lg(X_[c]) + a)))
                         j = calibrate("joint_diagonal", L.reset_index(drop=True), ["T1", "T2"], tau, alpha, None, rs)
                         acc.append(evaluate(T_.reset_index(drop=True), ["T1", "T2"], tau, j, None))
                     d = pd.DataFrame(acc)
-                    pol_rows.append(dict(design="E", pop=pop, rep=rep, stages="T1-T2", tau=tau, alpha=alpha, method="local_recalibrated_risk_20pct",
-                                         violation_rate=float((d.disagree > alpha).mean()), **d.mean(numeric_only=True).to_dict()))
+                    if len(d):
+                        pol_rows.append(dict(design="E", pop=pop, rep=rep, stages="T1-T2", tau=tau, alpha=alpha, method="local_recalibrated_risk_20pct",
+                                             violation_rate=float((d.disagree > alpha).mean()), local_splits_used=len(d), **d.mean(numeric_only=True).to_dict()))
                 pol_rows.append(dict(design="E", pop=pop, rep=rep, stages="T1-T2", tau=tau, alpha=alpha, method="full_information",
                                      **eval_acquire(Wn, ["T1", "T2"], tau, np.ones(len(Wn), bool))))
         log(f"  E {pop} repeat {rep} done ({time.time() - T0_:.0f}s)")
@@ -610,6 +649,27 @@ def nb_ipcw(D, t, e, pt, h=3.0):
     return (tp.sum() - fp.sum() * pt / (1 - pt)) / n
 
 
+def cens_weights_cond(Wt, h=3.0):
+    """conditional censoring survival G(u | x) from a Cox model of censoring on the stage-1/stage-2 risk logits
+    (+ diagnosis in CN+MCI); returns G(t_i-) and G(h) per participant"""
+    lg = lambda v: np.log(np.clip(v, 1e-6, 1 - 1e-6) / np.clip(1 - v, 1e-6, 1))
+    X = np.c_[lg(Wt.r_T1.to_numpy()), lg(Wt.r_T2.to_numpy())]
+    if Wt.BL_DX.nunique() > 1:
+        X = np.c_[X, (Wt.BL_DX == 2).to_numpy(float)]
+    X = (X - X.mean(0)) / (X.std(0) + 1e-9)
+    t, e = Wt.T_YEARS.to_numpy(), Wt.EVENT.to_numpy()
+    cm = CoxPHSurvivalAnalysis(alpha=1e-4).fit(X, Surv.from_arrays(e == 0, t))
+    sf = cm.predict_survival_function(X)
+    Gt = np.array([f(min(max(ti - 1e-9, f.x[0]), f.x[-1])) if ti - 1e-9 >= f.x[0] else 1.0 for f, ti in zip(sf, t)])
+    Gh = np.array([f(min(h, f.x[-1])) for f in sf])
+    return np.maximum(Gt, 1e-3), np.maximum(Gh, 1e-3)
+
+
+def nb_ipcw_cond(D, t, e, pt, Gt, Gh, h=3.0):
+    case = (e == 1) & (t <= h); ctrl = t > h
+    return (((D & case) / Gt).sum() - ((D & ctrl) / Gh).sum() * pt / (1 - pt)) / len(t)
+
+
 def nb_of(D, t, e, pt, n):
     npos = D.sum()
     if npos == 0:
@@ -623,6 +683,10 @@ for pop in ["MCI", "ALL"]:
         for rep in reps:
             Wc, _ = W("F", rep, "cal", "survformer", pop); Wt, _ = W(design, rep, role, "survformer", pop); rs = np.random.default_rng(SEED + rep)
             t, e = Wt.T_YEARS.to_numpy(), Wt.EVENT.to_numpy(); n = len(Wt)
+            try:
+                Gt_c, Gh_c = cens_weights_cond(Wt)
+            except Exception as ex:
+                log(f"  conditional IPCW failed ({ex}); column left empty"); Gt_c = Gh_c = None
             for pt in np.round(np.arange(0.10, 0.51, 0.05), 2):
                 j = calibrate("joint_diagonal", Wc, ["T1", "T2"], pt, 0.05, None, rs)
                 Pp = Pol(Wt, ["T1", "T2"], pt, None)
@@ -631,6 +695,7 @@ for pop in ["MCI", "ALL"]:
                     neg = ~D
                     fn100 = 100 * (neg.sum() * (1 - km_at(t[neg], e[neg])) / n) if neg.any() else 0.0
                     pdca.append(dict(design=design, pop=pop, rep=rep, threshold=pt, strategy=name, net_benefit=nb_of(D, t, e, pt, n), net_benefit_ipcw=nb_ipcw(D, t, e, pt),
+                                     net_benefit_ipcw_cond=nb_ipcw_cond(D, t, e, pt, Gt_c, Gh_c) if Gt_c is not None else np.nan,
                                      mri_rate=float((s_ >= 1).mean()) if name.startswith("policy") else (1.0 if name == "full_information" else 0.0),
                                      expected_missed_converters_per100=fn100))
     for design, role, reps in [("F", "test", MR), ("T", "adni3", [0]), ("E", "nacc", [MR[0]])]:
@@ -664,4 +729,8 @@ log("\n=== VALIDITY OVER RE-SPLITS ===")
 log(pd.DataFrame(val_rows).round(3).to_string(index=False))
 log("\n=== ABLATION / CLASSICAL + LTT (tau 0.3, alpha 0.05) ===")
 log(AB.groupby(["pop", "stages", "model"])[["disagree", "rel_cost", "auroc", "auroc_full"]].mean().round(3).to_string())
+import hashlib, platform
+pd.DataFrame([dict(script="96c", argv=" ".join(sys.argv[1:]), seed=SEED, delta=DELTA, reps=REPS, random_order_seed=12345,
+                   predictions_sha256=hashlib.sha256((PROC / f"v5_predictions{TAG}.csv").read_bytes()).hexdigest(),
+                   python=platform.python_version(), numpy=np.__version__, pandas=pd.__version__)]).to_csv(OUT / "run_manifest.csv", index=False)
 log(f"\nEXPERIMENT 96c COMPLETED in {time.time() - T0_:.0f} s; saved {OUT}")
