@@ -51,3 +51,13 @@ If you use this code, please cite the manuscript (citation to be added on public
 
 ## License
 MIT (see `LICENSE`).
+
+## Revision pipeline (Exp 96)
+| Step | Script | What it does |
+|---|---|---|
+| 96a | `src/96a_landmark_features.py [WIN or fixlm180]` | landmark cohorts; raw features with measurement dates (no look-ahead) |
+| 96b | `src/96b_frozen_models.py R ablate WIN mode` | frozen-model splits, SurvFormer, ablations, Cox comparators; modes `coxonly`, `addtrain`, `extraview`, `harm_strict`, `harm_subset` |
+| 96c | `src/96c_metrics_policies.py reps WIN harm` | prediction metrics; Learn-then-Test, Pareto and train-ordered Pareto calibration; transport; decision curves |
+| 96d | `src/96d_table1.py` | baseline characteristics |
+
+Run `scripts/run_v5.ps1`, then `run_v5b.ps1`, `run_v6.ps1` and `run_v9.ps1` from the project root.
