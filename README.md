@@ -72,3 +72,12 @@ Run `scripts/run_v5.ps1`, then `run_v5b.ps1`, `run_v6.ps1` and `run_v9.ps1` from
 * IPCW calibration (slope, calibration-in-the-large) and decision curves with marginal and conditional (Cox model of censoring) IPCW.
 * Each run writes `run_manifest.csv` (arguments, seeds, package versions, SHA-256 of its inputs). `scripts/run_v10.ps1` reruns every
   analysis from the landmark cohorts; the main 96c run stops with an error if the training-split predictions are missing.
+
+### Revision V11 (fourth review)
+* `96b` mode `v11`: retrains SurvFormer, MLP and stage-specific Cox with the same seeds and adds training-split predictions for MLP and Cox
+  (train-ordered testing with other risk models) and a plasma-before-MRI stage `T2p`; mode `nostrat`: simple random, unstratified splits.
+* `96c`: LTT-VoI candidate thresholds now come from the fitting half only; new outputs `v11_*.csv` (three-stage cost sensitivity,
+  cognition -> plasma -> MRI pathway, train-ordered testing by model, participant-cluster bootstrap of net-benefit differences,
+  calibration by quintile with one row per participant, NACC local recalibration effect, delta 0.05 versus 0.10).
+* `scripts/run_v11.ps1` runs these steps after the V10 pipeline.
+

@@ -58,7 +58,7 @@ REPS = int(sys.argv[1]) if len(sys.argv) > 1 else 200
 WIN = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] not in ("", "0") else ""
 HARM = sys.argv[3] if len(sys.argv) > 3 else ""          # strict | subset: NACC harmonisation variants from Exp 96b
 LTAG = (f"_win{WIN}" if WIN.isdigit() else f"_{WIN}") if WIN else ""
-TAG = LTAG + (f"_harm_{HARM}" if HARM else "")
+TAG = LTAG + ("_nostrat" if HARM == "nostrat" else (f"_harm_{HARM}" if HARM else ""))
 OUT = A.run_dir(ROOT, "exp96c_metrics_policies" + TAG)
 PROC = ROOT / "data/processed"
 SEED, DELTA = 961, 0.10
@@ -267,13 +267,17 @@ def kidx(a):
     return np.searchsorted(G, a, side="left") - 1          # margin G[j] stops iff a > G[j]  <=>  j <= k
 
 
+STAGEC = None
+
+
 class Pol:
     """loss/cost tables over the margin grid for a 2- or 3-stage policy on a sample"""
     def __init__(self, Wd, stages, tau, cost_last):
         self.n = len(Wd); self.K = len(stages); r = [Wd[f"r_{s}"].to_numpy() for s in stages]
         D = [x >= tau for x in r]; Df = D[-1]; self.r, self.D, self.Df = r, D, Df
         self.npos = int(Df.sum()); self.k = [kidx(np.abs(x - tau)) for x in r[:-1]]
-        self.c = [np.full(self.n, COST["T1"]), np.full(self.n, COST["T2"])] + ([cost_last] if self.K == 3 else [])
+        c1, c2 = (STAGEC[0], STAGEC[1]) if STAGEC else (COST["T1"], COST["T2"])     # STAGEC: costs of an alternative pathway (V11)
+        self.c = [np.full(self.n, c1), np.full(self.n, c2)] + ([cost_last] if self.K == 3 else [])
         self.full_cost = float(np.mean(sum(self.c)))
         y = lab3(Wd.T_YEARS.to_numpy(), Wd.EVENT.to_numpy()); self.y = y
 
@@ -469,21 +473,21 @@ for pop in ["MCI", "ALL"]:
                 pol_rows.append(dict(design="F", pop=pop, rep=rep, stages="T1-T2", tau=tau, alpha=alpha, method="band_0.10",
                                      **eval_acquire(Wt, st2, tau, np.abs(Wt.r_T1.to_numpy() - tau) <= 0.10)))
                 h = len(Wc) // 2; idx = rs.permutation(len(Wc)); g = voi_fit(Wc.iloc[idx[:h]], tau); Wh = Wc.iloc[idx[h:]]
-                sh, st_ = g(Wh), g(Wt)
+                sh, st_, sfit = g(Wh), g(Wt), g(Wc.iloc[idx[:h]])
                 pol_rows.append(dict(design="F", pop=pop, rep=rep, stages="T1-T2", tau=tau, alpha=alpha, method="VoI_20pct",
                                      **eval_acquire(Wt, st2, tau, st_ >= np.quantile(sh, 0.20))))
                 pol_rows.append(dict(design="F", pop=pop, rep=rep, stages="T1-T2", tau=tau, alpha=alpha, method="VoI_matched",
                                      **eval_acquire(Wt, st2, tau, st_ >= np.quantile(sh, 1 - acq_m.mean()) if acq_m.mean() > 0 else np.zeros(len(Wt), bool))))
-                qchosen = 1.0                                       # LTT-VoI: fixed sequence over acquisition share on the held half
+                qchosen = 1.0                                       # LTT-VoI: thresholds fixed from the FITTING half; fixed sequence tested on the held half
                 Df = (Wh.r_T2 >= tau).to_numpy(); D1 = (Wh.r_T1 >= tau).to_numpy()
                 for q in np.round(np.arange(1.0, -0.001, -0.02), 2):
-                    acq = sh >= (np.quantile(sh, 1 - q) if q > 0 else np.inf)
+                    acq = sh >= (np.quantile(sfit, 1 - q) if q > 0 else np.inf)
                     if pval(((~acq) & (D1 != Df)).sum(), len(Wh), alpha) <= DELTA:
                         qchosen = q
                     else:
                         break
                 pol_rows.append(dict(design="F", pop=pop, rep=rep, stages="T1-T2", tau=tau, alpha=alpha, method="LTT_VoI",
-                                     **eval_acquire(Wt, st2, tau, st_ >= (np.quantile(sh, 1 - qchosen) if qchosen > 0 else np.inf))))
+                                     **eval_acquire(Wt, st2, tau, st_ >= (np.quantile(sfit, 1 - qchosen) if qchosen > 0 else np.inf))))
                 pol_rows.append(dict(design="F", pop=pop, rep=rep, stages="T1-T2", tau=tau, alpha=alpha, method="full_information",
                                      **eval_acquire(Wt, st2, tau, np.ones(len(Wt), bool))))
                 pol_rows.append(dict(design="F", pop=pop, rep=rep, stages="T1-T2", tau=tau, alpha=alpha, method="cognition_only",
@@ -711,6 +715,198 @@ for pop in ["MCI", "ALL"]:
 pd.DataFrame(pdca).groupby(["design", "pop", "threshold", "strategy"]).mean(numeric_only=True).drop(columns="rep").reset_index().to_csv(OUT / "policy_decision_curves.csv", index=False)
 pd.DataFrame(calq).to_csv(OUT / "calibration_quintiles.csv", index=False)
 log(f"  policy decision curves and calibration quintiles done ({time.time() - T0_:.0f}s)")
+
+
+# ================================================================ V11 analyses (fourth review); each block uses its own random generator
+HAS_TRAIN = ((P.design == "F") & (P.role == "train")).any()
+if HAS_TRAIN:                                                # main analysis only (needs training-split predictions)
+    v11 = {}
+    # ---- (a) three-stage cost sensitivity: other price ratios reshape the candidate frontier
+    CSCEN = {"base": {}, "PET 2.0": {"pet": 2.0}, "plasma 0.1": {"plasma": 0.1}, "MRI 2.0": {"T2": 2.0}, "CSF 0.5, PET 2.0": {"csf": 0.5, "pet": 2.0}}
+    COST0 = dict(COST); rows_ = []
+    for cname, upd in CSCEN.items():
+        COST.clear(); COST.update(COST0); COST.update(upd)
+        for pop in ["MCI", "ALL"]:
+            for rep in MR:
+                Wc, _ = W("F", rep, "cal", "survformer", pop); Wt, _ = W("F", rep, "test", "survformer", pop)
+                Wtr = W("F", rep, "train", "survformer", pop)[0]; Wcf = W("F", rep, "train_cf", "survformer", pop)[0] if ((P.design == "F") & (P.role == "train_cf")).any() else None
+                rs = np.random.default_rng(SEED + 500 + rep)
+                for bst in BIOSCEN:
+                    Wc3, Wt3, Wr3 = subset_bio(Wc, bst), subset_bio(Wt, bst), subset_bio(Wtr, bst)
+                    if len(Wc3) < 60 or len(Wt3) < 30:
+                        continue
+                    st3 = ["T1", "T2", bst]
+                    for meth, Wo in [("train_ordered", Wr3), ("crossfit_ordered", subset_bio(Wcf, bst) if Wcf is not None else None), ("pareto", None), ("joint_diagonal", None)]:
+                        if meth == "crossfit_ordered" and Wo is None:
+                            continue
+                        j = calibrate("train_ordered" if Wo is not None else meth, Wc3, st3, TAU0, 0.05, cost_last_of(Wc3, bst), rs, Wtr=Wo, ctr=cost_last_of(Wo, bst) if Wo is not None else None)
+                        rows_.append(dict(cost_scenario=cname, pop=pop, rep=rep, stages=f"T1-T2-{bst}", method=meth, **evaluate(Wt3, st3, TAU0, j, cost_last_of(Wt3, bst))))
+    COST.clear(); COST.update(COST0)
+    v11["cost_sensitivity_3stage"] = pd.DataFrame(rows_)
+    log(f"  V11 (a) three-stage cost sensitivity done ({time.time() - T0_:.0f}s)")
+
+    # ---- (b) alternative pathway: cognition -> plasma p-tau217 -> MRI (participants with plasma)
+    rows_ = []
+    if (P.stage == "T2p").any():
+        for pop in ["MCI", "ALL"]:
+            for rep in MR:
+                Wc, _ = W("F", rep, "cal", "survformer", pop); Wt, _ = W("F", rep, "test", "survformer", pop); Wtr = W("F", rep, "train", "survformer", pop)[0]
+                if "r_T2p" not in Wc or "r_T2p" not in Wtr:
+                    continue
+                rs = np.random.default_rng(SEED + 600 + rep)
+                Wc3, Wt3, Wr3 = subset_bio(Wc, "T3_plasma"), subset_bio(Wt, "T3_plasma"), subset_bio(Wtr, "T3_plasma")
+                if len(Wc3) < 60 or len(Wt3) < 30:
+                    continue
+                for path, st3, sc in [("cognition-MRI-plasma", ["T1", "T2", "T3_plasma"], None), ("cognition-plasma-MRI", ["T1", "T2p", "T3_plasma"], (COST["T1"], COST["plasma"], COST["T2"]))]:
+                    STAGEC = sc
+                    cl = lambda d: np.full(len(d), COST["T2"] if sc else COST["plasma"])
+                    for meth in ["train_ordered", "pareto", "joint_diagonal"]:
+                        j = calibrate(meth, Wc3, st3, TAU0, 0.05, cl(Wc3), rs, Wtr=Wr3, ctr=cl(Wr3))
+                        e_ = evaluate(Wt3, st3, TAU0, j, cl(Wt3))
+                        e_["abs_cost"] = e_["rel_cost"] * (COST["T1"] + COST["T2"] + COST["plasma"])
+                        rows_.append(dict(pathway=path, pop=pop, rep=rep, method=meth, **e_))
+                    STAGEC = None
+    v11["plasma_first_pathway"] = pd.DataFrame(rows_)
+    log(f"  V11 (b) plasma-first pathway done ({time.time() - T0_:.0f}s)")
+
+    # ---- (c) train-ordered Pareto testing with other stage-wise risk models
+    rows_ = []
+    for model in ["survformer", "mlp", "cox_stage"]:
+        if not ((P.design == "F") & (P.role == "train") & (P.model == model)).any():
+            continue
+        for pop in ["MCI", "ALL"]:
+            for rep in MR:
+                Wc, _ = W("F", rep, "cal", model, pop); Wt, _ = W("F", rep, "test", model, pop); Wtr = W("F", rep, "train", model, pop)[0]
+                rs = np.random.default_rng(SEED + 700 + rep)
+                for bst in BIOSCEN:
+                    if f"r_{bst}" not in Wc or f"r_{bst}" not in Wtr:
+                        continue
+                    Wc3, Wt3, Wr3 = subset_bio(Wc, bst), subset_bio(Wt, bst), subset_bio(Wtr, bst)
+                    if len(Wc3) < 60 or len(Wt3) < 30:
+                        continue
+                    st3 = ["T1", "T2", bst]
+                    for meth in ["train_ordered", "random_ordered_front", "pareto", "joint_diagonal"]:
+                        j = calibrate(meth, Wc3, st3, TAU0, 0.05, cost_last_of(Wc3, bst), rs, Wtr=Wr3, ctr=cost_last_of(Wr3, bst))
+                        rows_.append(dict(model=model, pop=pop, rep=rep, stages=f"T1-T2-{bst}", method=meth, **evaluate(Wt3, st3, TAU0, j, cost_last_of(Wt3, bst))))
+    v11["topt_by_model"] = pd.DataFrame(rows_)
+    log(f"  V11 (c) train-ordered testing by model done ({time.time() - T0_:.0f}s)")
+
+    # ---- (d) net-benefit differences with a participant-cluster bootstrap (participants recur across repeats)
+    rows_ = []; B_ = 1000
+    for design, role in [("F", "test"), ("E", "nacc")]:
+        for pop in ["MCI", "ALL"]:
+            for pt in [0.2, 0.3, 0.4]:
+                per = []
+                for rep in MR:
+                    Wc, _ = W("F", rep, "cal", "survformer", pop); Wt, _ = W(design, rep, role, "survformer", pop)
+                    j = calibrate("joint_diagonal", Wc, ["T1", "T2"], pt, 0.05, None, np.random.default_rng(SEED + rep))
+                    Pp = Pol(Wt, ["T1", "T2"], pt, None); s_ = np.full(Pp.n, 1) if j is None else Pp.stop(j)
+                    per.append(dict(ids=Wt.id.astype(str).to_numpy(), t=Wt.T_YEARS.to_numpy(), e=Wt.EVENT.to_numpy(), Dp=np.choose(s_, Pp.D), Dc=Pp.D[0], Df=Pp.D[1]))
+                uid = np.unique(np.concatenate([q["ids"] for q in per]))
+                for q in per:
+                    q["pos"] = pd.Series(np.arange(len(q["ids"])), index=q["ids"])     # each participant appears at most once per repeat
+
+                def diffs(sample_ids):
+                    out = []
+                    for q in per:
+                        idx_ = q["pos"].reindex(sample_ids).dropna().to_numpy().astype(int)
+                        if len(idx_) == 0:
+                            continue
+                        nb = lambda D: nb_of(D[idx_], q["t"][idx_], q["e"][idx_], pt, len(idx_))
+                        out.append((nb(q["Dp"]) - nb(q["Df"]), nb(q["Dp"]) - nb(q["Dc"]), nb(q["Dp"])))
+                    return np.mean(out, axis=0)
+                est = diffs(uid); rsb = np.random.default_rng(SEED + 800); bs = np.array([diffs(rsb.choice(uid, len(uid))) for _ in range(B_)])
+                lo, hi = np.percentile(bs, [2.5, 97.5], axis=0)
+                rows_.append(dict(design=design, pop=pop, threshold=pt, nb_policy=est[2], diff_vs_full=est[0], lo_vs_full=lo[0], hi_vs_full=hi[0],
+                                  diff_vs_cognition=est[1], lo_vs_cognition=lo[1], hi_vs_cognition=hi[1], n_participants=len(uid), boot=B_))
+    v11["net_benefit_bootstrap"] = pd.DataFrame(rows_)
+    # calibration by quintile with one row per participant (predictions averaged over the repeats in which the participant was tested)
+    cq_ = []
+    for pop in ["MCI", "ALL"]:
+        Wt = pd.concat([W("F", r, "test", "survformer", pop)[0] for r in MR]).groupby("id").agg(r_T2=("r_T2", "mean"), T_YEARS=("T_YEARS", "first"), EVENT=("EVENT", "first")).reset_index()
+        q = pd.qcut(Wt.r_T2.rank(method="first"), 5, labels=False)
+        for g_ in range(5):
+            x = Wt[q == g_]; tt, ss, ci = kaplan_meier_estimator(x.EVENT.astype(bool).to_numpy(), x.T_YEARS.to_numpy(), conf_type="log-log")
+            i = np.searchsorted(tt, 3.0, side="right") - 1
+            cq_.append(dict(design="F_unique", pop=pop, quintile=g_ + 1, n=len(x), predicted=float(x.r_T2.mean()),
+                            observed=1 - (ss[i] if i >= 0 else 1.0), obs_lo=1 - (ci[1][i] if i >= 0 else 1.0), obs_hi=1 - (ci[0][i] if i >= 0 else 1.0)))
+    v11["calibration_quintiles_unique"] = pd.DataFrame(cq_)
+    log(f"  V11 (d) net-benefit bootstrap and unique-participant calibration done ({time.time() - T0_:.0f}s)")
+
+    # ---- (e) NACC: effect of local risk recalibration on calibration, accuracy, utility and acquisition (tau 0.3, alpha 0.05)
+    rows_ = []
+    lg_ = lambda x: np.log(np.clip(x, 1e-6, 1 - 1e-6) / np.clip(1 - x, 1e-6, 1))
+
+
+    def cal_summary(d, tau):
+        t, e = d.T_YEARS.to_numpy(), d.EVENT.to_numpy(); r = d.r_T2.to_numpy(); y = lab3(t, e); m = y >= 0
+        x, sc = kaplan_meier_estimator(~e.astype(bool), t); Gc = lambda u: np.maximum(np.interp(u, x, sc, left=1.0), 1e-3)
+        w = np.where(y == 1, 1 / Gc(np.maximum(t - 1e-9, 0)), np.where(y == 0, 1 / Gc(3.0), 0.0))
+        lp = lg_(r[m]); sl = LogisticRegression(C=1e6, max_iter=2000).fit(lp[:, None], y[m], sample_weight=w[m])
+        f_ = lambda a_: np.average(1 / (1 + np.exp(-(a_ + lp))), weights=w[m]) - np.average(y[m], weights=w[m])
+        brier = float(np.sum(w * (np.where(y == 1, 1.0, 0.0) - r) ** 2 * (y >= 0)) / len(r))
+        obs = 1 - km_at(t, e)
+        return dict(cal_slope_ipcw=sl.coef_[0][0], cal_int_ipcw=brentq(f_, -10, 10) if f_(-10) < 0 < f_(10) else np.nan, brier3_ipcw=brier,
+                    expected=float(r.mean()), observed=obs)
+
+
+    for pop in ["MCI", "ALL"]:
+        rep0 = MR[0]; Wc, _ = W("F", rep0, "cal", "survformer", pop); Wn, _ = W("E", rep0, "nacc", "survformer", pop)
+        rs = np.random.default_rng(SEED + 900); acc = []
+        for b in range(REPS):
+            idx = rs.permutation(len(Wn)); kk = int(0.2 * len(Wn)); h2 = kk // 2
+            Lr, L, T_ = Wn.iloc[idx[:h2]].copy(), Wn.iloc[idx[h2:kk]].copy(), Wn.iloc[idx[kk:]].copy()
+            obs = 1 - km_at(Lr.T_YEARS.to_numpy(), Lr.EVENT.to_numpy())
+            fa = lambda a_: (1 / (1 + np.exp(-(lg_(Lr.r_T2.to_numpy()) + a_)))).mean() - obs
+            if not (np.isfinite(obs) and fa(-8) < 0 < fa(8)):
+                continue
+            a = brentq(fa, -8, 8); Tr, Lrc = T_.copy(), L.copy()
+            for X_ in (Lrc, Tr):
+                for c in ["r_T1", "r_T2"]:
+                    X_[c] = 1 / (1 + np.exp(-(lg_(X_[c]) + a)))
+            t, e = T_.T_YEARS.to_numpy(), T_.EVENT.to_numpy()
+            for name, Lx, Tx, jj in [("transferred, original risk", None, T_, calibrate("joint_diagonal", Wc, ["T1", "T2"], TAU0, 0.05, None, rs)),
+                                     ("local margins, original risk", L, T_, None), ("local margins, recalibrated risk", Lrc, Tr, None)]:
+                if jj is None:
+                    jj = calibrate("joint_diagonal", Lx.reset_index(drop=True), ["T1", "T2"], TAU0, 0.05, None, rs)
+                Tx = Tx.reset_index(drop=True); ev = evaluate(Tx, ["T1", "T2"], TAU0, jj, None)
+                Pp = Pol(Tx, ["T1", "T2"], TAU0, None); s_ = np.full(Pp.n, 1) if jj is None else Pp.stop(jj); D = np.choose(s_, Pp.D)
+                acc.append(dict(variant=name, b=b, nb=nb_of(D, t, e, TAU0, len(t)), nb_full=nb_of(Pp.D[1], t, e, TAU0, len(t)), **cal_summary(Tx, TAU0),
+                                **{k: ev[k] for k in ["disagree", "acq_stage2", "rel_cost", "sens", "spec", "auroc"]}))
+        d = pd.DataFrame(acc)
+        if len(d):
+            g = d.groupby("variant").mean(numeric_only=True).drop(columns="b").reset_index(); g["pop"] = pop; g["samples"] = d.groupby("variant").size().to_numpy(); rows_.append(g)
+    v11["nacc_local_recalibration_effect"] = pd.concat(rows_) if rows_ else pd.DataFrame()
+    log(f"  V11 (e) local recalibration effect done ({time.time() - T0_:.0f}s)")
+
+    # ---- (f) certification confidence: delta 0.05 versus 0.10 at the primary settings
+    rows_ = []; D0 = DELTA
+    for dl in [0.10, 0.05]:
+        DELTA = dl
+        for pop in ["MCI", "ALL"]:
+            for rep in MR:
+                Wc, _ = W("F", rep, "cal", "survformer", pop); Wt, _ = W("F", rep, "test", "survformer", pop); Wtr = W("F", rep, "train", "survformer", pop)[0]
+                rs = np.random.default_rng(SEED + 1000 + rep)
+                for a in [0.02, 0.05, 0.10]:
+                    j = calibrate("joint_diagonal", Wc, ["T1", "T2"], TAU0, a, None, rs)
+                    rows_.append(dict(delta=dl, pop=pop, rep=rep, alpha=a, stages="T1-T2", method="LTT", **evaluate(Wt, ["T1", "T2"], TAU0, j, None)))
+                    Wc3, Wt3, Wr3 = subset_bio(Wc, "T3_any"), subset_bio(Wt, "T3_any"), subset_bio(Wtr, "T3_any")
+                    j = calibrate("train_ordered", Wc3, ["T1", "T2", "T3_any"], TAU0, a, cost_last_of(Wc3, "T3_any"), rs, Wtr=Wr3, ctr=cost_last_of(Wr3, "T3_any"))
+                    rows_.append(dict(delta=dl, pop=pop, rep=rep, alpha=a, stages="T1-T2-T3_any", method="train_ordered",
+                                      **evaluate(Wt3, ["T1", "T2", "T3_any"], TAU0, j, cost_last_of(Wt3, "T3_any"))))
+    DELTA = D0
+    v11["delta_sensitivity"] = pd.DataFrame(rows_)
+    for k, d in v11.items():
+        d.to_csv(OUT / f"v11_{k}.csv", index=False)
+    log(f"  V11 (f) delta sensitivity done; V11 outputs written ({time.time() - T0_:.0f}s)")
+    for k in ["cost_sensitivity_3stage", "plasma_first_pathway", "topt_by_model", "delta_sensitivity"]:
+        d = v11[k]
+        if len(d):
+            gcols = [c for c in ["cost_scenario", "pathway", "model", "delta", "pop", "alpha", "stages", "method"] if c in d]
+            log(f"\n=== V11 {k} ===\n" + d.groupby(gcols)[["disagree", "rel_cost"]].mean().round(3).to_string())
+    log("\n=== V11 net_benefit_bootstrap ===\n" + v11["net_benefit_bootstrap"].round(3).to_string(index=False))
+    if len(v11["nacc_local_recalibration_effect"]):
+        log("\n=== V11 nacc_local_recalibration_effect ===\n" + v11["nacc_local_recalibration_effect"].round(3).to_string(index=False))
 
 R2 = pd.DataFrame(pol_rows); R2.to_csv(OUT / "policies_by_repeat.csv", index=False)
 keys = ["design", "pop", "stages", "tau", "alpha", "method"]

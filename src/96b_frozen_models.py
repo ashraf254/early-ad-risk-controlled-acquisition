@@ -58,9 +58,11 @@ COXONLY = MODE == "coxonly"          # refit only the Cox comparators and replac
 EXTRAVIEW = MODE == "extraview"      # retrain SurvFormer + Cox and add cognitive-test-only stages (no CDR-SB, FAQ or MCI status)
 ADDTRAIN = MODE == "addtrain"        # retrain SurvFormer and add its predictions on the TRAINING split (used only to order candidates)
 HARM = MODE[5:] if MODE.startswith("harm_") else ""
-FULL = ABLATE and MODE == ""         # V10 main run: also restricted models, training-split and cross-fitted training predictions   # NACC harmonisation: strict (ADNI training CN parameters) or subset (held-out NACC CN reference)
+FULL = ABLATE and MODE == ""
+V11 = MODE == "v11"                  # retrain SurvFormer, MLP and Cox; add training-split predictions for MLP/Cox and the plasma-first stage
+NOSTRAT = MODE == "nostrat"          # simple random (unstratified) train/calibration/test splits; SurvFormer + Cox only         # V10 main run: also restricted models, training-split and cross-fitted training predictions   # NACC harmonisation: strict (ADNI training CN parameters) or subset (held-out NACC CN reference)
 TAG = (f"_win{WIN}" if WIN.isdigit() else f"_{WIN}") if WIN else ""
-OTAG = TAG + (f"_harm_{HARM}" if HARM else "")
+OTAG = TAG + (f"_harm_{HARM}" if HARM else "") + ("_nostrat" if NOSTRAT else "")
 OUT = A.run_dir(ROOT, "exp96b_frozen_models" + TAG)
 PROC = ROOT / "data/processed"
 SEED, SEEDS, EPOCHS, BATCH, PATIENCE = 96, 5, 80, 256, 10
@@ -230,7 +232,8 @@ class CoxStage:
 def stage_views(feats, mri):
     v = {"T0": set(DEMO), "T1": set(DEMO + COG), "T2": set(DEMO + COG + mri), "T3_any": set(DEMO + COG + mri + BIO),
          "T3_plasma": set(DEMO + COG + mri + ["plasma_ptau217"]), "T3_pet": set(DEMO + COG + mri + ["centiloid"]),
-         "T3_csf": set(DEMO + COG + mri + ["csf_ptau_ab42"])}
+         "T3_csf": set(DEMO + COG + mri + ["csf_ptau_ab42"]),
+         "T2p": set(DEMO + COG + ["plasma_ptau217"])}                    # V11: plasma before MRI (cognition -> plasma -> MRI)
     v["T1_noCDRFAQ"] = v["T1"] - NOCRIT; v["T2_noCDRFAQ"] = v["T2"] - NOCRIT
     v["T1_cogonly"] = v["T1"] - NOCRIT - {"mci"}; v["T2_cogonly"] = v["T2"] - NOCRIT - {"mci"}
     if EXTRAVIEW:
@@ -257,7 +260,7 @@ def predict(models, D, meta, views, role, rep, design, rows, ext=False):
             else:
                 jobs.append((name, mdl, st, show))
     for name, mdl, st, show in jobs:
-            if ext and st.startswith("T3"):
+            if ext and (st.startswith("T3") or st == "T2p"):
                 continue
             if isinstance(mdl, dict):                                   # cox_stage: one model per stage (incl. no-CDR/FAQ)
                 S = mdl[st].surv(D)
@@ -276,6 +279,13 @@ def predict(models, D, meta, views, role, rep, design, rows, ext=False):
 
 def fit_all(Xtr, ttr, etr, feats, groups, mri):
     t1 = time.time(); X = Xtr[feats].to_numpy(float); M = {}
+    if V11 or NOSTRAT:
+        v = stage_views(feats, mri)
+        M["survformer"] = Ens(X, ttr, etr, feats, groups)
+        if V11:
+            M["mlp"] = Ens(X, ttr, etr, feats, groups, arch="mlp")
+        M["cox_stage"] = {k: CoxStage(Xtr, ttr, etr, [c for c in feats if c in v[k]]) for k in v}
+        log(f"    models fitted in {time.time() - t1:.0f}s"); return M
     if not COXONLY:
         M["survformer"] = Ens(X, ttr, etr, feats, groups)
     if ADDTRAIN:
@@ -305,8 +315,8 @@ METAA = ["RID", "BL_DX", "PHASE", "T_YEARS", "EVENT"]
 for rep in range(R):
     log(f"\n=== design F, repeat {rep + 1}/{R} ===")
     idx = np.arange(len(XA))
-    tr, rest = train_test_split(idx, test_size=0.4, stratify=strat, random_state=SEED + rep)
-    ca, te = train_test_split(rest, test_size=0.5, stratify=strat.iloc[rest], random_state=SEED + rep)
+    tr, rest = train_test_split(idx, test_size=0.4, stratify=None if NOSTRAT else strat, random_state=SEED + rep)
+    ca, te = train_test_split(rest, test_size=0.5, stratify=None if NOSTRAT else strat.iloc[rest], random_state=SEED + rep)
     ref = pd.Series(False, index=XA.index); ref.iloc[tr] = (XA.BL_DX.iloc[tr] == 1).to_numpy()
     PA = fit_wscore(XA, ref)
     nref = XN.BL_DX == 1
@@ -319,13 +329,13 @@ for rep in range(R):
     groups = {**{c: "demo" for c in DEMO}, **{c: "cog" for c in COG}, **{c: "mri" for c in keep}, **{c: "bio" for c in BIO}}
     M = fit_all(DA.iloc[tr], XA.T_YEARS.to_numpy()[tr], XA.EVENT.to_numpy()[tr], feats, groups, keep)
     v = stage_views(feats, keep)
-    MAINV = {k: x for k, x in v.items() if k in ("T0", "T1", "T2") or k.startswith("T3")}
-    roles = [("train", tr)] if ADDTRAIN else ([("cal", ca), ("test", te)] + ([("train", tr)] if FULL else []))
+    MAINV = {k: x for k, x in v.items() if k in ("T0", "T1", "T2", "T2p") or k.startswith("T3")}
+    roles = [("train", tr)] if ADDTRAIN else ([("cal", ca), ("test", te)] + ([("train", tr)] if (FULL or V11 or NOSTRAT) else []))
     for role, ii in roles:
         meta = XA.iloc[ii][METAA].rename(columns={"RID": "id"}).reset_index(drop=True)
         meta = meta.assign(has_plasma=XA.plasma_ptau217.iloc[ii].notna().to_numpy(), has_pet=XA.centiloid.iloc[ii].notna().to_numpy(),
                            has_csf=XA.csf_ptau_ab42.iloc[ii].notna().to_numpy())
-        Mr = {"survformer": M["survformer"]} if role == "train" else M
+        Mr = {"survformer": M["survformer"]} if (role == "train" and not V11) else M
         predict(Mr, DA.iloc[ii].reset_index(drop=True), meta, MAINV if role == "train" else v, role, rep, "F", rows)
     if FULL:                                               # cross-fitted (2-fold) training predictions: candidate ordering without in-sample optimism
         f1, f2 = train_test_split(tr, test_size=0.5, stratify=strat.iloc[tr], random_state=SEED + 100 + rep)
@@ -336,16 +346,25 @@ for rep in range(R):
                                has_csf=XA.csf_ptau_ab42.iloc[prd_i].notna().to_numpy())
             predict({"survformer": Mcf}, DA.iloc[prd_i].reset_index(drop=True), meta, MAINV, "train_cf", rep, "F", rows)
     metaN = XN[["NACCID", "BL_DX", "T_YEARS", "EVENT", "EVENT_AD", "DEATH_BEFORE_DEM", "T_DEATH_YEARS"]].rename(columns={"NACCID": "id"})
-    if not ADDTRAIN:
+    if not ADDTRAIN and not V11:
         ev = ~nref.to_numpy() if HARM == "subset" else np.ones(len(XN), bool)
         predict(M, DN[ev].reset_index(drop=True), metaN[ev].reset_index(drop=True), v, "nacc", rep, "E", rows, ext=True)
     pd.concat(rows).to_csv(PROC / f"v5_predictions{OTAG}_partial.csv", index=False)
     log(f"  repeat {rep + 1} done ({time.time() - T0_:.0f}s); MRI features {len(keep)}; train {len(tr)}, cal {len(ca)}, test {len(te)}")
 
-if HARM:
+if V11:                                                   # merge: keep every existing row, add only new (role, model, stage) rows
+    old = pd.read_csv(PROC / f"v5_predictions{TAG}.csv", low_memory=False); new = pd.concat(rows)
+    key = ["design", "rep", "role", "model", "stage"]
+    have = set(map(tuple, old[key].drop_duplicates().astype(str).to_numpy()))
+    new = new[[tuple(x) not in have for x in new[key].astype(str).to_numpy()]]
+    P = pd.concat([old, new], ignore_index=True); P.to_csv(PROC / f"v5_predictions{TAG}.csv", index=False)
+    (PROC / f"v5_predictions{OTAG}_partial.csv").unlink(missing_ok=True)
+    log(f"EXPERIMENT 96b (v11) COMPLETED in {time.time() - T0_:.0f} s; added {len(new)} rows: "
+        f"{new.groupby(['role', 'model']).stage.unique().to_dict()}"); sys.exit(0)
+if HARM or NOSTRAT:
     P = pd.concat(rows); P.to_csv(PROC / f"v5_predictions{OTAG}.csv", index=False)
     (PROC / f"v5_predictions{OTAG}_partial.csv").unlink(missing_ok=True)
-    log(f"EXPERIMENT 96b (harmonisation {HARM}) COMPLETED in {time.time() - T0_:.0f} s"); sys.exit(0)
+    log(f"EXPERIMENT 96b ({HARM or 'nostrat'}) COMPLETED in {time.time() - T0_:.0f} s"); sys.exit(0)
 log("\n=== design T: ADNI1 + GO/2 -> ADNI3 ===")
 dev = np.where(XA.PHASE.isin(["ADNI1", "ADNIGO2"]))[0]; tst = np.where(XA.PHASE == "ADNI3")[0]
 tr, ca = train_test_split(dev, test_size=0.2, stratify=strat.iloc[dev], random_state=SEED)
